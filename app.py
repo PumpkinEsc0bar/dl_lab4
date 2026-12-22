@@ -1,7 +1,8 @@
-
 import io
 import json
+import os
 from pathlib import Path
+import urllib.request
 import numpy as np
 from PIL import Image
 import streamlit as st
@@ -9,9 +10,14 @@ import tensorflow as tf
 
 st.set_page_config(page_title="Lab 4: U-Net Pedestrian Segmentation", layout="wide")
 
-MODEL_PATH = Path("https://github.com/PumpkinEsc0bar/dl_lab4/releases/download/1.0/unet_pedestrian_best.keras")
+DEFAULT_MODEL_URL = (
+    "https://github.com/PumpkinEsc0bar/dl_lab4/releases/download/1.0/unet_pedestrian_best.keras"
+)
+MODEL_PATH = Path(os.getenv("MODEL_WEIGHTS_PATH", "models/unet_pedestrian_best.keras"))
+MODEL_URL = os.getenv("MODEL_URL", DEFAULT_MODEL_URL).strip()
 SAMPLES_DIR = Path("sample_test_images")
 METRICS_PATH = Path("artifacts/test_metrics.json")
+
 
 def dice_coef(y_true, y_pred, smooth=1e-6):
     y_true_f = tf.reshape(y_true, [-1])
@@ -19,12 +25,14 @@ def dice_coef(y_true, y_pred, smooth=1e-6):
     inter = tf.reduce_sum(y_true_f * y_pred_f)
     return (2.0 * inter + smooth) / (tf.reduce_sum(y_true_f) + tf.reduce_sum(y_pred_f) + smooth)
 
+
 def iou_coef(y_true, y_pred, smooth=1e-6):
     y_true_f = tf.reshape(y_true, [-1])
     y_pred_f = tf.reshape(tf.cast(y_pred > 0.5, tf.float32), [-1])
     inter = tf.reduce_sum(y_true_f * y_pred_f)
     union = tf.reduce_sum(y_true_f) + tf.reduce_sum(y_pred_f) - inter
     return (inter + smooth) / (union + smooth)
+
 
 def bce_dice_loss(y_true, y_pred, smooth=1e-6):
     bce = tf.keras.losses.binary_crossentropy(y_true, y_pred)
@@ -34,27 +42,56 @@ def bce_dice_loss(y_true, y_pred, smooth=1e-6):
     dice = (2.0 * inter + smooth) / (tf.reduce_sum(y_true_f) + tf.reduce_sum(y_pred_f) + smooth)
     return tf.reduce_mean(bce) + (1.0 - dice)
 
+
+def download_model_if_needed(dest_path: Path, url: str) -> None:
+    if dest_path.exists() and dest_path.stat().st_size > 0:
+        return
+    if not url:
+        raise FileNotFoundError(f"Model not found at {dest_path} and MODEL_URL is empty.")
+
+    dest_path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path = dest_path.with_suffix(".keras.part")
+
+    req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
+    try:
+        with urllib.request.urlopen(req, timeout=120) as resp, open(tmp_path, "wb") as out:
+            while True:
+                chunk = resp.read(1024 * 1024)
+                if not chunk:
+                    break
+                out.write(chunk)
+        if tmp_path.stat().st_size < 1024:
+            raise RuntimeError("Downloaded checkpoint looks too small or invalid.")
+        tmp_path.replace(dest_path)
+    except Exception:
+        if tmp_path.exists():
+            tmp_path.unlink()
+        raise
+
+
 @st.cache_resource
 def load_segmentation_model():
-    if not MODEL_PATH.exists():
-        return None
-    return tf.keras.models.load_model(
-        MODEL_PATH,
-        custom_objects={
-            "bce_dice_loss": bce_dice_loss,
-            "dice_coef": dice_coef,
-            "iou_coef": iou_coef,
-        },
-        compile=False,
-    )
+    with st.spinner("Loading U-Net checkpoint (downloading from GitHub Releases if needed)..."):
+        download_model_if_needed(MODEL_PATH, MODEL_URL)
+        return tf.keras.models.load_model(
+            MODEL_PATH,
+            custom_objects={
+                "bce_dice_loss": bce_dice_loss,
+                "dice_coef": dice_coef,
+                "iou_coef": iou_coef,
+            },
+            compile=False,
+        )
+
 
 def make_overlay(rgb_img: Image.Image, binary_mask: np.ndarray, alpha: float = 0.45) -> Image.Image:
     base = np.asarray(rgb_img.convert("RGB"), dtype=np.float32)
     color_mask = np.zeros_like(base)
-    color_mask[:, :, 0] = 255.0  # Red highlight for pedestrians
+    color_mask[:, :, 0] = 255.0
     m = binary_mask[..., None].astype(np.float32)
     blended = np.where(m > 0, (1 - alpha) * base + alpha * color_mask, base)
     return Image.fromarray(np.clip(blended, 0, 255).astype(np.uint8))
+
 
 def compute_np_metrics(gt_bin: np.ndarray, pred_bin: np.ndarray):
     inter = np.logical_and(gt_bin, pred_bin).sum()
@@ -63,36 +100,44 @@ def compute_np_metrics(gt_bin: np.ndarray, pred_bin: np.ndarray):
     iou = inter / (union + 1e-6)
     return float(dice), float(iou)
 
+
 def to_png_bytes(img: Image.Image) -> bytes:
     buf = io.BytesIO()
     img.save(buf, format="PNG")
     return buf.getvalue()
 
+
 st.title("Lab 4: U-Net Binary Semantic Segmentation (Pedestrian vs. Background)")
 st.caption("Encoder–decoder U-Net with skip connections trained on Penn-Fudan Pedestrian masks.")
 
+saved_metrics = {}
 if METRICS_PATH.exists():
-    saved_metrics = json.loads(METRICS_PATH.read_text())
+    saved_metrics = json.loads(METRICS_PATH.read_text(encoding="utf-8"))
     c1, c2, c3 = st.columns(3)
     c1.metric("Held-out Test Dice", f"{saved_metrics.get('test_dice', 0):.4f}")
     c2.metric("Held-out Test IoU", f"{saved_metrics.get('test_iou', 0):.4f}")
     c3.metric("Input Resolution", f"{saved_metrics.get('img_size', [128, 128])}")
 
-model = load_segmentation_model()
-if model is None:
-    st.error("Model checkpoint not found at `models/unet_pedestrian_best.keras`. Add it to the repo before deploying.")
+try:
+    model = load_segmentation_model()
+except Exception as exc:
+    st.error(f"Failed to load U-Net model: {exc}")
     st.stop()
 
 input_h, input_w = model.input_shape[1], model.input_shape[2]
+default_thr = float(saved_metrics.get("best_val_threshold", 0.50))
+default_thr = min(max(default_thr, 0.10), 0.90)
 
 with st.sidebar:
     st.header("Inference Settings")
-    threshold = st.slider("Foreground Threshold", 0.10, 0.90, 0.50, 0.05)
+    threshold = st.slider("Foreground Threshold", 0.10, 0.90, default_thr, 0.05)
     alpha = st.slider("Overlay Opacity", 0.10, 0.85, 0.45, 0.05)
 
-    sample_files = sorted(
-        [p for p in SAMPLES_DIR.glob("*.png") if not p.name.endswith("_gt.png")]
-    ) if SAMPLES_DIR.exists() else []
+    sample_files = (
+        sorted([p for p in SAMPLES_DIR.glob("*.png") if not p.name.endswith("_gt.png")])
+        if SAMPLES_DIR.exists()
+        else []
+    )
 
     source_mode = st.radio("Image Source", ["Sample Test Images", "Upload Image"])
     gt_file = None
@@ -100,7 +145,9 @@ with st.sidebar:
     uploaded_file = None
 
     if source_mode == "Sample Test Images" and sample_files:
-        selected_sample = st.selectbox("Choose a bundled test image", sample_files, format_func=lambda p: p.name)
+        selected_sample = st.selectbox(
+            "Choose a bundled test image", sample_files, format_func=lambda p: p.name
+        )
     else:
         uploaded_file = st.file_uploader("Upload RGB image", type=["png", "jpg", "jpeg"])
         gt_file = st.file_uploader("Optional: Upload ground-truth mask", type=["png", "jpg", "jpeg"])
