@@ -9,7 +9,7 @@ import tensorflow as tf
 
 st.set_page_config(page_title="Lab 4: U-Net Pedestrian Segmentation", layout="wide")
 
-MODEL_PATH = Path("model/unet_pedestrian_best.keras")
+MODEL_PATH = Path("https://github.com/PumpkinEsc0bar/dl_lab4/releases/download/1.0/unet_pedestrian_best.keras")
 SAMPLES_DIR = Path("sample_test_images")
 METRICS_PATH = Path("artifacts/test_metrics.json")
 
